@@ -1,0 +1,17 @@
+node_modules/
+.env
+.env.*
+*.env
+secrets/
+**/application_default_credentials.json
+**/*service-account*.json
+**/*credentials*.json
+**/.config/gcloud/
+**/.aws/
+*.key
+*.pem
+*.p12
+*.pfx
+*.jks
+*.keystore
+!.env.example

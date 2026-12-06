@@ -1,0 +1,472 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Bol Khata · Live Counter</title>
+    <style>
+      :root {
+        color-scheme: light;
+        font-family: system-ui, sans-serif;
+        color: #17231d;
+        background: #f3f5ef;
+      }
+      * { box-sizing: border-box; }
+      body { margin: 0; }
+      header {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 1rem;
+        padding: 1rem clamp(1rem, 4vw, 3rem);
+        color: white;
+        background: #194f38;
+      }
+      h1, h2, p { margin-top: 0; }
+      h1 { margin-bottom: .15rem; font-size: 1.25rem; }
+      header p { margin-bottom: 0; color: #d7ecdf; font-size: .9rem; }
+      main {
+        display: grid;
+        grid-template-columns: minmax(0, 1.35fr) minmax(280px, .9fr);
+        gap: 1rem;
+        max-width: 1200px;
+        margin: 1.25rem auto;
+        padding: 0 1rem;
+      }
+      .panel {
+        min-width: 0;
+        padding: 1rem;
+        border: 1px solid #dce3da;
+        border-radius: 12px;
+        background: white;
+        box-shadow: 0 3px 12px #163c2610;
+      }
+      .voice { grid-column: 1 / -1; }
+      .controls { display: flex; align-items: center; gap: .75rem; flex-wrap: wrap; }
+      button {
+        padding: .65rem 1rem;
+        border: 0;
+        border-radius: 8px;
+        color: white;
+        background: #216747;
+        font: inherit;
+        font-weight: 650;
+        cursor: pointer;
+      }
+      button.secondary { background: #59665d; }
+      button.reject { background: #a63d37; }
+      button:disabled { opacity: .5; cursor: not-allowed; }
+      #status { color: #536057; }
+      .scroll { max-height: 330px; overflow: auto; }
+      .transcript-line, .timeline-item, .approval {
+        padding: .65rem 0;
+        border-bottom: 1px solid #edf0eb;
+      }
+      .label { color: #536057; font-size: .8rem; font-weight: 700; text-transform: uppercase; }
+      .transcript-line p, .timeline-item p, .approval p { margin: .2rem 0 0; overflow-wrap: anywhere; }
+      .interim { color: #68756c; font-style: italic; }
+      table { width: 100%; border-collapse: collapse; font-size: .9rem; }
+      th, td { padding: .5rem .3rem; border-bottom: 1px solid #edf0eb; text-align: left; }
+      th { color: #536057; font-size: .78rem; }
+      .approval-actions { display: flex; gap: .5rem; margin-top: .5rem; }
+      .owner-token { display: grid; gap: .35rem; margin-bottom: .75rem; }
+      .owner-token input { max-width: 24rem; padding: .55rem; font: inherit; }
+      .muted { color: #68756c; }
+      @media (max-width: 760px) {
+        main { grid-template-columns: 1fr; }
+        .voice { grid-column: auto; }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div>
+        <h1>Bol Khata</h1>
+        <p>Live kirana counter assistant</p>
+      </div>
+      <span id="connection-label">Offline</span>
+    </header>
+    <main>
+      <section class="panel voice">
+        <h2>Voice counter</h2>
+        <div class="controls">
+          <button id="start-button">Start</button>
+          <button id="stop-button" class="secondary" disabled>Stop</button>
+          <span id="status" role="status">Ready when you are.</span>
+          <span>Latency: not measured</span>
+        </div>
+      </section>
+      <section class="panel">
+        <h2>Live transcript</h2>
+        <div id="transcript" class="scroll" aria-live="polite">
+          <p class="muted">Conversation transcript appears here.</p>
+        </div>
+      </section>
+      <section class="panel">
+        <h2>Action timeline</h2>
+        <div id="timeline" class="scroll">
+          <p class="muted">Tool actions will appear here.</p>
+        </div>
+      </section>
+      <section class="panel">
+        <h2>Owner approvals</h2>
+        <label class="owner-token" for="owner-token">
+          Owner approval token
+          <input id="owner-token" type="password" autocomplete="current-password">
+        </label>
+        <p class="muted">Approval decisions require the server-side OWNER_APPROVAL_TOKEN.</p>
+        <div id="approvals"><p class="muted">No pending approvals.</p></div>
+      </section>
+      <section class="panel">
+        <h2>Customers</h2>
+        <div id="customers"><p class="muted">Waiting for a live session.</p></div>
+        <h2 style="margin-top: 1.25rem">Stock &amp; reorders</h2>
+        <div id="stock"><p class="muted">Waiting for a live session.</p></div>
+        <div id="reorders"></div>
+      </section>
+    </main>
+    <script>
+      const startButton = document.querySelector("#start-button");
+      const stopButton = document.querySelector("#stop-button");
+      const statusLabel = document.querySelector("#status");
+      const connectionLabel = document.querySelector("#connection-label");
+      const transcript = document.querySelector("#transcript");
+      const timeline = document.querySelector("#timeline");
+      const approvalsPanel = document.querySelector("#approvals");
+      const ownerTokenInput = document.querySelector("#owner-token");
+      const customersPanel = document.querySelector("#customers");
+      const stockPanel = document.querySelector("#stock");
+      const reordersPanel = document.querySelector("#reorders");
+      let socket;
+      let microphone;
+      let audioContext;
+      let captureNode;
+      let mutedGain;
+      let ready = false;
+      let nextPlaybackTime = 0;
+      let playbackSources = new Set();
+      let interimLine;
+
+      function addTranscript(speaker, text, interim = false) {
+        if (transcript.querySelector(".muted")) transcript.replaceChildren();
+        if (speaker === "user" && interim && interimLine) {
+          interimLine.querySelector("p").textContent = text;
+          return;
+        }
+        const line = document.createElement("div");
+        line.className = `transcript-line${interim ? " interim" : ""}`;
+        const label = document.createElement("span");
+        label.className = "label";
+        label.textContent = speaker === "agent" ? "Bol Khata" : "Counter";
+        const body = document.createElement("p");
+        body.textContent = text;
+        line.append(label, body);
+        transcript.append(line);
+        transcript.scrollTop = transcript.scrollHeight;
+        interimLine = interim ? line : null;
+      }
+
+      function addTimeline(event) {
+        if (timeline.querySelector(".muted")) timeline.replaceChildren();
+        const item = document.createElement("div");
+        item.className = "timeline-item";
+        const title = document.createElement("strong");
+        title.textContent = event.name;
+        const detail = document.createElement("p");
+        detail.textContent = JSON.stringify(event.result);
+        const time = document.createElement("span");
+        time.className = "muted";
+        time.textContent = new Date(event.timestamp).toLocaleTimeString();
+        item.append(title, detail, time);
+        timeline.prepend(item);
+      }
+
+      function renderSnapshot(snapshot) {
+        customersPanel.replaceChildren();
+        const customerTable = document.createElement("table");
+        customerTable.innerHTML = "<thead><tr><th>Customer</th><th>Area</th><th>Balance</th><th>Limit</th></tr></thead>";
+        const customerBody = document.createElement("tbody");
+        for (const customer of snapshot.customers ?? []) {
+          const row = document.createElement("tr");
+          for (const value of [customer.name, customer.area, `₹${customer.balance}`, `₹${customer.credit_limit}`]) {
+            const cell = document.createElement("td");
+            cell.textContent = value;
+            row.append(cell);
+          }
+          customerBody.append(row);
+        }
+        customerTable.append(customerBody);
+        customersPanel.append(customerTable);
+
+        stockPanel.replaceChildren();
+        const stockTable = document.createElement("table");
+        stockTable.innerHTML = "<thead><tr><th>Item</th><th>Stock</th><th>Reorder at</th></tr></thead>";
+        const stockBody = document.createElement("tbody");
+        for (const product of snapshot.stock ?? []) {
+          const row = document.createElement("tr");
+          for (const value of [`${product.item} (${product.unit})`, product.stock, product.reorder_threshold]) {
+            const cell = document.createElement("td");
+            cell.textContent = value;
+            row.append(cell);
+          }
+          stockBody.append(row);
+        }
+        stockTable.append(stockBody);
+        stockPanel.append(stockTable);
+
+        reordersPanel.replaceChildren();
+        const reorderTitle = document.createElement("h3");
+        reorderTitle.textContent = "Reorder drafts";
+        reordersPanel.append(reorderTitle);
+        if (!(snapshot.reorders ?? []).length) {
+          const empty = document.createElement("p");
+          empty.className = "muted";
+          empty.textContent = "No reorder drafts.";
+          reordersPanel.append(empty);
+        } else {
+          for (const reorder of snapshot.reorders) {
+            const line = document.createElement("p");
+            line.textContent = `${reorder.item}: order ${reorder.quantity} (${reorder.status})`;
+            reordersPanel.append(line);
+          }
+        }
+
+        renderApprovals(snapshot);
+      }
+
+      function renderApprovals(snapshot) {
+        approvalsPanel.replaceChildren();
+        const pending = (snapshot.approvals ?? []).filter((approval) => approval.status === "pending");
+        if (!pending.length) {
+          const empty = document.createElement("p");
+          empty.className = "muted";
+          empty.textContent = "No pending approvals.";
+          approvalsPanel.append(empty);
+          return;
+        }
+        for (const approval of pending) {
+          const entry = (snapshot.pending_entries ?? []).find((item) => item.approval_id === approval.approval_id);
+          const customer = (snapshot.customers ?? []).find((item) => item.id === approval.customer_id);
+          const card = document.createElement("div");
+          card.className = "approval";
+          const description = document.createElement("p");
+          description.textContent = `${customer?.name ?? "Customer"} · ₹${approval.amount}${entry?.item ? ` · ${entry.quantity} ${entry.item}` : " · payment"}`;
+          const actions = document.createElement("div");
+          actions.className = "approval-actions";
+          for (const [label, approve, className] of [
+            ["Approve", true, ""],
+            ["Reject", false, "reject"],
+          ]) {
+            const button = document.createElement("button");
+            button.textContent = label;
+            if (className) button.className = className;
+            button.addEventListener("click", () => {
+              if (socket?.readyState === WebSocket.OPEN) {
+                socket.send(JSON.stringify({
+                  type: "owner_decision",
+                  approval_id: approval.approval_id,
+                  approve,
+                  owner_token: ownerTokenInput.value,
+                }));
+              }
+            });
+            actions.append(button);
+          }
+          card.append(description, actions);
+          approvalsPanel.append(card);
+        }
+      }
+
+      function stopPlayback() {
+        for (const source of playbackSources) {
+          source.stop();
+        }
+        playbackSources.clear();
+        if (audioContext) nextPlaybackTime = audioContext.currentTime;
+      }
+
+      function playPcm(base64) {
+        if (!audioContext) return;
+        const bytes = Uint8Array.from(atob(base64), (character) => character.charCodeAt(0));
+        const sampleCount = Math.floor(bytes.byteLength / 2);
+        if (!sampleCount) return;
+        const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        const buffer = audioContext.createBuffer(1, sampleCount, 24000);
+        const channel = buffer.getChannelData(0);
+        for (let index = 0; index < sampleCount; index += 1) {
+          channel[index] = view.getInt16(index * 2, true) / 32768;
+        }
+        const source = audioContext.createBufferSource();
+        source.buffer = buffer;
+        source.connect(audioContext.destination);
+        source.onended = () => playbackSources.delete(source);
+        const startAt = Math.max(audioContext.currentTime, nextPlaybackTime);
+        source.start(startAt);
+        nextPlaybackTime = startAt + buffer.duration;
+        playbackSources.add(source);
+      }
+
+      function handleServerMessage(message) {
+        switch (message.type) {
+          case "ready":
+            ready = true;
+            connectionLabel.textContent = "Connected";
+            statusLabel.textContent = "Listening. Speak naturally in Hindi, English, or Hinglish.";
+            break;
+          case "error":
+            statusLabel.textContent = message.message;
+            connectionLabel.textContent = "Error";
+            break;
+          case "live_closed":
+            connectionLabel.textContent = "Live session closed";
+            statusLabel.textContent = "Live session ended. Check server logs for the close reason.";
+            break;
+          case "transcript":
+            addTranscript(message.speaker, message.text, message.interim);
+            break;
+          case "timeline":
+            addTimeline(message.event);
+            break;
+          case "snapshot":
+            renderSnapshot(message);
+            break;
+          case "audio":
+            playPcm(message.data);
+            break;
+          case "interrupted":
+            stopPlayback();
+            break;
+        }
+      }
+
+      async function startMicrophone() {
+        microphone = await navigator.mediaDevices.getUserMedia({ audio: true });
+        audioContext = new AudioContext();
+        await audioContext.audioWorklet.addModule(URL.createObjectURL(new Blob([`
+          class PcmCaptureProcessor extends AudioWorkletProcessor {
+            constructor() {
+              super();
+              this.ratio = sampleRate / 16000;
+              this.position = 0;
+              this.pending = new Float32Array(0);
+            }
+            process(inputs, outputs) {
+              const input = inputs[0];
+              if (!input || !input.length || !input[0].length) return true;
+              const frames = input[0].length;
+              const mono = new Float32Array(frames);
+              for (let frame = 0; frame < frames; frame += 1) {
+                let sum = 0;
+                for (const channel of input) sum += channel[frame] || 0;
+                mono[frame] = sum / input.length;
+              }
+              const combined = new Float32Array(this.pending.length + mono.length);
+              combined.set(this.pending);
+              combined.set(mono, this.pending.length);
+              const samples = [];
+              while (this.position + 1 < combined.length) {
+                const index = Math.floor(this.position);
+                const fraction = this.position - index;
+                samples.push(combined[index] * (1 - fraction) + combined[index + 1] * fraction);
+                this.position += this.ratio;
+              }
+              const consumed = Math.floor(this.position);
+              this.pending = combined.slice(consumed);
+              this.position -= consumed;
+              if (samples.length) {
+                const pcm = new Int16Array(samples.length);
+                for (let index = 0; index < samples.length; index += 1) {
+                  const value = Math.max(-1, Math.min(1, samples[index]));
+                  pcm[index] = value < 0 ? value * 32768 : value * 32767;
+                }
+                this.port.postMessage(pcm.buffer, [pcm.buffer]);
+              }
+              for (const output of outputs) {
+                for (const channel of output) channel.fill(0);
+              }
+              return true;
+            }
+          }
+          registerProcessor("pcm-capture", PcmCaptureProcessor);
+        `], { type: "text/javascript" })));
+        const source = audioContext.createMediaStreamSource(microphone);
+        captureNode = new AudioWorkletNode(audioContext, "pcm-capture", {
+          numberOfInputs: 1,
+          numberOfOutputs: 1,
+          outputChannelCount: [1],
+        });
+        mutedGain = audioContext.createGain();
+        mutedGain.gain.value = 0;
+        captureNode.port.onmessage = (event) => {
+          if (ready && socket?.readyState === WebSocket.OPEN) socket.send(event.data);
+        };
+        source.connect(captureNode).connect(mutedGain).connect(audioContext.destination);
+        await audioContext.resume();
+      }
+
+      async function cleanupMedia() {
+        ready = false;
+        stopPlayback();
+        captureNode?.disconnect();
+        mutedGain?.disconnect();
+        microphone?.getTracks().forEach((track) => track.stop());
+        microphone = null;
+        if (audioContext && audioContext.state !== "closed") await audioContext.close();
+        audioContext = null;
+        captureNode = null;
+        mutedGain = null;
+      }
+
+      async function start() {
+        startButton.disabled = true;
+        statusLabel.textContent = "Connecting and requesting microphone access…";
+        stopButton.disabled = false;
+        try {
+          await startMicrophone();
+          const scheme = location.protocol === "https:" ? "wss:" : "ws:";
+          const connection = new WebSocket(`${scheme}//${location.host}/live`);
+          socket = connection;
+          connection.binaryType = "arraybuffer";
+          connection.onopen = () => {
+            connectionLabel.textContent = "Connecting to Gemini…";
+          };
+          connection.onmessage = (event) => {
+            if (typeof event.data !== "string") return;
+            try { handleServerMessage(JSON.parse(event.data)); }
+            catch (error) { statusLabel.textContent = `Invalid server message: ${error.message}`; }
+          };
+          connection.onerror = () => {
+            statusLabel.textContent = "WebSocket connection failed.";
+            connectionLabel.textContent = "Error";
+          };
+          connection.onclose = () => {
+            if (socket !== connection) return;
+            socket = null;
+            void cleanupMedia();
+            connectionLabel.textContent = "Offline";
+            stopButton.disabled = true;
+            startButton.disabled = false;
+          };
+        } catch (error) {
+          statusLabel.textContent = `Could not start microphone: ${error.message}`;
+          stopButton.disabled = true;
+          startButton.disabled = false;
+          await stop();
+        }
+      }
+
+      async function stop() {
+        socket?.close();
+        socket = null;
+        await cleanupMedia();
+        startButton.disabled = false;
+        stopButton.disabled = true;
+        statusLabel.textContent = "Stopped.";
+        connectionLabel.textContent = "Offline";
+      }
+
+      startButton.addEventListener("click", start);
+      stopButton.addEventListener("click", stop);
+    </script>
+  </body>
+</html>
